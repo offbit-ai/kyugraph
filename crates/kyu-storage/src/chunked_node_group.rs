@@ -113,6 +113,11 @@ impl ChunkedNodeGroup {
                             c.set_string(row, smol_str::SmolStr::new(s));
                             c.set_num_values(row + 1);
                         }
+                        // A list has no byte form. The caller sets it with `set_list` after the append.
+                        ColumnChunk::List(c) => {
+                            c.set_null(row, true);
+                            c.set_num_values(row + 1);
+                        }
                     }
                 }
                 None => {

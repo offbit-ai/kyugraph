@@ -2342,6 +2342,148 @@ mod tests {
     // ---- apply_delta tests ----
 
     #[test]
+    fn list_columns_round_trip() {
+        use crate::Connection;
+        use kyu_delta::DeltaBatchBuilder;
+        use std::collections::HashMap;
+
+        let db = Database::in_memory();
+        let conn = db.connect();
+        conn.query("CREATE NODE TABLE Npc (id STRING, tags STRING[], scores INT64[], weights DOUBLE[], flags BOOL[], PRIMARY KEY (id))")
+            .unwrap();
+        conn.query("CREATE (:Npc {id: 'a', tags: ['guard', 'night'], scores: [1, 2], weights: [0.5], flags: [true]})")
+            .unwrap();
+        let list = |items: Vec<TypedValue>| TypedValue::List(items);
+        conn.query_with_params(
+            "CREATE (:Npc {id: $id, tags: $tags, scores: $scores})",
+            HashMap::from([
+                ("id".to_string(), TypedValue::String("b".into())),
+                (
+                    "tags".to_string(),
+                    list(vec![TypedValue::String("trader".into())]),
+                ),
+                (
+                    "scores".to_string(),
+                    list(vec![
+                        TypedValue::Int64(7),
+                        TypedValue::Int64(8),
+                        TypedValue::Int64(9),
+                    ]),
+                ),
+            ]),
+        )
+        .unwrap();
+        let batch = DeltaBatchBuilder::new("npcs", 1)
+            .upsert_node(
+                "Npc",
+                "c",
+                vec![],
+                [(
+                    "tags",
+                    list(vec![
+                        TypedValue::String("guard".into()),
+                        TypedValue::String("trader".into()),
+                    ]),
+                )],
+            )
+            .build();
+        conn.apply_delta(batch).unwrap();
+
+        let rows = |conn: &Connection, query: &str| -> Vec<Vec<TypedValue>> {
+            let result = conn.query(query).unwrap();
+            result.iter_rows().map(|row| row.to_vec()).collect()
+        };
+        assert_eq!(
+            rows(
+                &conn,
+                "MATCH (n:Npc) WHERE n.id = 'a' RETURN n.tags, n.scores, n.weights, n.flags"
+            ),
+            vec![vec![
+                list(vec![
+                    TypedValue::String("guard".into()),
+                    TypedValue::String("night".into())
+                ]),
+                list(vec![TypedValue::Int64(1), TypedValue::Int64(2)]),
+                list(vec![TypedValue::Double(0.5)]),
+                list(vec![TypedValue::Bool(true)]),
+            ]]
+        );
+        assert_eq!(
+            rows(
+                &conn,
+                "MATCH (n:Npc) WHERE 'guard' IN n.tags RETURN n.id ORDER BY n.id"
+            ),
+            vec![
+                vec![TypedValue::String("a".into())],
+                vec![TypedValue::String("c".into())]
+            ]
+        );
+        assert_eq!(
+            rows(
+                &conn,
+                "MATCH (n:Npc) WHERE n.id = 'b' RETURN size(n.scores)"
+            ),
+            vec![vec![TypedValue::Int64(3)]]
+        );
+        conn.query("MATCH (n:Npc) WHERE n.id = 'a' SET n.tags = ['captain']")
+            .unwrap();
+        assert_eq!(
+            rows(&conn, "MATCH (n:Npc) WHERE n.id = 'a' RETURN n.tags"),
+            vec![vec![list(vec![TypedValue::String("captain".into())])]]
+        );
+
+        let restored =
+            Database::from_snapshot(&db.snapshot(1_048_576).unwrap(), 1_048_576).unwrap();
+        assert_eq!(
+            rows(
+                &restored.connect(),
+                "MATCH (n:Npc) WHERE n.id = 'c' RETURN n.tags"
+            ),
+            vec![vec![list(vec![
+                TypedValue::String("guard".into()),
+                TypedValue::String("trader".into())
+            ])]]
+        );
+    }
+
+    #[test]
+    fn list_columns_survive_restart() {
+        let dir = std::env::temp_dir().join("kyu_test_persist_lists");
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let db = Database::open(&dir).unwrap();
+            let conn = db.connect();
+            conn.query("CREATE NODE TABLE Npc (id STRING, tags STRING[], PRIMARY KEY (id))")
+                .unwrap();
+            conn.query("CREATE (:Npc {id: 'a', tags: ['guard', 'night']})")
+                .unwrap();
+            conn.query("CREATE (:Npc {id: 'b', tags: []})").unwrap();
+        }
+        {
+            let db = Database::open(&dir).unwrap();
+            let result = db
+                .connect()
+                .query("MATCH (n:Npc) RETURN n.id, n.tags ORDER BY n.id")
+                .unwrap();
+            let rows: Vec<Vec<TypedValue>> = result.iter_rows().map(|row| row.to_vec()).collect();
+            assert_eq!(
+                rows,
+                vec![
+                    vec![
+                        TypedValue::String("a".into()),
+                        TypedValue::List(vec![
+                            TypedValue::String("guard".into()),
+                            TypedValue::String("night".into())
+                        ]),
+                    ],
+                    vec![TypedValue::String("b".into()), TypedValue::List(vec![])],
+                ]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn delta_upsert_new_nodes() {
         use kyu_delta::DeltaBatchBuilder;
 

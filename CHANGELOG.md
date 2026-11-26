@@ -6,6 +6,14 @@ All notable changes to KyuGraph are documented in this file.
 
 ### Added
 
+- **kyu-parser / kyu-storage / kyu-api: list columns** — `CREATE NODE TABLE` and
+  `CREATE REL TABLE` declare list columns as `STRING[]`, `INT64[]`, `DOUBLE[]`,
+  `BOOL[]` and the other element types, nested as `INT64[][]`, or with a fixed
+  size as `FLOAT[3]`. `CREATE`, `SET`, parameters and `apply_delta` write lists,
+  and queries read them, filter them with `IN` and measure them with `size`. A
+  list parameter casts to the column's element type. Lists survive checkpoints
+  and directory persistence.
+
 - **kyu-binder / kyu-api: `IF NOT EXISTS` support** — `CREATE NODE TABLE IF NOT
   EXISTS` and `CREATE REL TABLE IF NOT EXISTS` now work end-to-end. The
   `if_not_exists` flag is propagated from parser → binder → executor; when the

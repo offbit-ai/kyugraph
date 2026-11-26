@@ -139,11 +139,7 @@ pub(crate) fn decode(bytes: &[u8], limit: usize) -> KyuResult<(CatalogContent, N
             .to_vec();
         for row in table.rows {
             if row.len() != schema.len()
-                || row.iter().zip(&schema).any(|(value, ty)| {
-                    !matches!(value, TypedValue::Null)
-                        && value.logical_type() != *ty
-                        && !matches!((value, ty), (TypedValue::Int64(_), LogicalType::Serial))
-                })
+                || row.iter().zip(&schema).any(|(value, ty)| !fits(value, ty))
             {
                 return Err(error("snapshot row does not match schema"));
             }
@@ -151,6 +147,19 @@ pub(crate) fn decode(bytes: &[u8], limit: usize) -> KyuResult<(CatalogContent, N
         }
     }
     Ok((catalog, storage))
+}
+
+// Whether `value` can be stored in a column of type `ty`. A list fits when each of its
+// elements fits the element type, so an empty list fits any list column.
+fn fits(value: &TypedValue, ty: &LogicalType) -> bool {
+    match (value, ty) {
+        (TypedValue::Null, _) => true,
+        (TypedValue::Int64(_), LogicalType::Serial) => true,
+        (TypedValue::List(items), LogicalType::List(element)) => {
+            items.iter().all(|item| fits(item, element))
+        }
+        _ => value.logical_type() == *ty,
+    }
 }
 
 #[cfg(test)]

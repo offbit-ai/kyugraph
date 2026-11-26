@@ -49,6 +49,10 @@ pub fn implicit_cast_cost(from: &LogicalType, to: &LogicalType) -> Option<u32> {
         // Float to double
         (LogicalType::Float, LogicalType::Double) => Some(1),
 
+        // A list casts to another list type when its elements do, as a list parameter,
+        // whose elements are ANY, does to a list column's type.
+        (LogicalType::List(from), LogicalType::List(to)) => implicit_cast_cost(from, to),
+
         // Anything to string
         (_, LogicalType::String) => Some(100),
 

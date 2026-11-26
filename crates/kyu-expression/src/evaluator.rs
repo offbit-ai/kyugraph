@@ -555,6 +555,18 @@ fn eval_cast(val: &TypedValue, target: &LogicalType) -> KyuResult<TypedValue> {
             TypedValue::Int16(_) => Ok(val.clone()),
             _ => Err(KyuError::Runtime(format!("cannot cast {val:?} to INT16"))),
         },
+        LogicalType::List(element) => match val {
+            TypedValue::List(items) => items
+                .iter()
+                .map(|item| eval_cast(item, element))
+                .collect::<KyuResult<Vec<_>>>()
+                .map(TypedValue::List),
+            _ => Err(KyuError::Runtime(format!(
+                "cannot cast {val:?} to {}",
+                target.type_name()
+            ))),
+        },
+        LogicalType::Any => Ok(val.clone()),
         _ => Err(KyuError::Runtime(format!(
             "cast to {} not supported in scalar evaluator",
             target.type_name()

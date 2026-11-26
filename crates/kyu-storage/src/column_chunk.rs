@@ -5,7 +5,7 @@
 //! `ColumnChunk` is the type-erased enum wrapper.
 
 use kyu_common::InternalId;
-use kyu_types::{Interval, LogicalType, PhysicalType};
+use kyu_types::{Interval, LogicalType, PhysicalType, TypedValue};
 
 use crate::null_mask::NullMask;
 use crate::storage_types::{ColumnChunkMetadata, ColumnChunkStats, ResidencyState, StorageValue};
@@ -481,11 +481,90 @@ impl StringChunkData {
     }
 }
 
+/// In-memory list column chunk: stores one `TypedValue::List` or null per row.
+///
+/// A list has no fixed size, so the chunk stores each value as it is, as
+/// `StringChunkData` does for strings.
+pub struct ListChunkData {
+    data_type: LogicalType,
+    data: Vec<Option<TypedValue>>,
+    capacity: u64,
+    num_values: u64,
+    residency_state: ResidencyState,
+}
+
+impl ListChunkData {
+    pub fn new(data_type: LogicalType, capacity: u64) -> Self {
+        let mut data = Vec::with_capacity(capacity as usize);
+        data.resize(capacity as usize, None);
+        Self {
+            data_type,
+            data,
+            capacity,
+            num_values: 0,
+            residency_state: ResidencyState::InMemory,
+        }
+    }
+
+    pub fn data_type(&self) -> &LogicalType {
+        &self.data_type
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    pub fn num_values(&self) -> u64 {
+        self.num_values
+    }
+
+    pub fn is_null(&self, pos: u64) -> bool {
+        self.data[pos as usize].is_none()
+    }
+
+    pub fn set_null(&mut self, pos: u64, is_null: bool) {
+        if is_null {
+            self.data[pos as usize] = None;
+        }
+    }
+
+    pub fn residency_state(&self) -> ResidencyState {
+        self.residency_state
+    }
+
+    /// Append a null value.
+    pub fn append_null(&mut self) {
+        debug_assert!(self.num_values < self.capacity);
+        self.num_values += 1;
+    }
+
+    /// Set the list at a specific position.
+    pub fn set_list(&mut self, pos: u64, val: TypedValue) {
+        self.data[pos as usize] = Some(val);
+    }
+
+    /// Get the list at the given position. Returns `None` for nulls.
+    pub fn get(&self, pos: u64) -> Option<&TypedValue> {
+        self.data[pos as usize].as_ref()
+    }
+
+    /// Access the underlying data slice for ValueVector construction.
+    pub fn data_slice(&self) -> &[Option<TypedValue>] {
+        &self.data
+    }
+
+    /// Set num_values directly (used when bulk-loading).
+    pub fn set_num_values(&mut self, n: u64) {
+        self.num_values = n;
+    }
+}
+
 /// Type-erased column chunk wrapper.
 pub enum ColumnChunk {
     Fixed(ColumnChunkData),
     Bool(BoolChunkData),
     String(StringChunkData),
+    List(ListChunkData),
 }
 
 impl ColumnChunk {
@@ -496,6 +575,8 @@ impl ColumnChunk {
             ColumnChunk::Bool(BoolChunkData::new(capacity))
         } else if physical == PhysicalType::String {
             ColumnChunk::String(StringChunkData::new(capacity))
+        } else if physical == PhysicalType::List {
+            ColumnChunk::List(ListChunkData::new(data_type, capacity))
         } else {
             ColumnChunk::Fixed(ColumnChunkData::new(data_type, capacity))
         }
@@ -506,6 +587,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.data_type(),
             Self::Bool(c) => c.data_type(),
             Self::String(_) => &LogicalType::String,
+            Self::List(c) => c.data_type(),
         }
     }
 
@@ -514,6 +596,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.num_values(),
             Self::Bool(c) => c.num_values(),
             Self::String(c) => c.num_values(),
+            Self::List(c) => c.num_values(),
         }
     }
 
@@ -522,6 +605,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.capacity(),
             Self::Bool(c) => c.capacity(),
             Self::String(c) => c.capacity(),
+            Self::List(c) => c.capacity(),
         }
     }
 
@@ -530,6 +614,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.is_null(pos),
             Self::Bool(c) => c.is_null(pos),
             Self::String(c) => c.is_null(pos),
+            Self::List(c) => c.is_null(pos),
         }
     }
 
@@ -538,6 +623,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.set_null(pos, is_null),
             Self::Bool(c) => c.set_null(pos, is_null),
             Self::String(c) => c.set_null(pos, is_null),
+            Self::List(c) => c.set_null(pos, is_null),
         }
     }
 
@@ -546,6 +632,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.append_null(),
             Self::Bool(c) => c.append_null(),
             Self::String(c) => c.append_null(),
+            Self::List(c) => c.append_null(),
         }
     }
 
@@ -554,6 +641,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.residency_state(),
             Self::Bool(c) => c.residency_state(),
             Self::String(c) => c.residency_state(),
+            Self::List(c) => c.residency_state(),
         }
     }
 
@@ -563,6 +651,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.set_raw(pos, bytes),
             Self::Bool(_) => panic!("set_raw not supported for BoolChunkData"),
             Self::String(_) => panic!("set_raw not supported for StringChunkData"),
+            Self::List(_) => panic!("set_raw not supported for ListChunkData"),
         }
     }
 
@@ -572,6 +661,7 @@ impl ColumnChunk {
             Self::Fixed(c) => c.set_num_values(n),
             Self::Bool(c) => c.set_num_values(n),
             Self::String(c) => c.set_num_values(n),
+            Self::List(c) => c.set_num_values(n),
         }
     }
 }

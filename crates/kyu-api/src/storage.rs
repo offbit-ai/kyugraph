@@ -98,6 +98,13 @@ impl NodeGroupStorage {
         let num_rows = table.node_group.num_rows();
         table.deleted.resize(num_rows);
 
+        // Lists have no byte form, so they are set in their chunk after the append.
+        for (col_idx, value) in values.iter().enumerate() {
+            if matches!(value, TypedValue::List(_)) {
+                self.update_cell(table_id, num_rows - 1, col_idx, value)?;
+            }
+        }
+
         Ok(())
     }
 
@@ -157,6 +164,12 @@ impl NodeGroupStorage {
             }
             (ColumnChunk::String(c), TypedValue::String(s)) => {
                 c.set_string(local_row, s.clone());
+            }
+            (ColumnChunk::List(c), TypedValue::Null) => {
+                c.set_null(local_row, true);
+            }
+            (ColumnChunk::List(c), TypedValue::List(_)) => {
+                c.set_list(local_row, value.clone());
             }
             _ => {
                 return Err(KyuError::Storage(format!(
@@ -277,6 +290,12 @@ fn column_chunk_to_value_vector(chunk: &ColumnChunk, num_rows: usize) -> ValueVe
         ColumnChunk::Fixed(c) => ValueVector::Flat(FlatVector::from_column_chunk(c, num_rows)),
         ColumnChunk::Bool(c) => ValueVector::Bool(BoolVector::from_bool_chunk(c, num_rows)),
         ColumnChunk::String(c) => ValueVector::String(StringVector::from_string_chunk(c, num_rows)),
+        ColumnChunk::List(c) => ValueVector::Owned(
+            c.data_slice()[..num_rows]
+                .iter()
+                .map(|value| value.clone().unwrap_or(TypedValue::Null))
+                .collect(),
+        ),
     }
 }
 

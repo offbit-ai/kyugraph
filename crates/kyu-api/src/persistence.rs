@@ -218,6 +218,7 @@ const TAG_INT64: u8 = 5;
 const TAG_FLOAT: u8 = 6;
 const TAG_DOUBLE: u8 = 7;
 const TAG_STRING: u8 = 8;
+const TAG_LIST: u8 = 9;
 
 fn serialize_typed_value(buf: &mut Vec<u8>, val: &TypedValue) {
     match val {
@@ -255,6 +256,13 @@ fn serialize_typed_value(buf: &mut Vec<u8>, val: &TypedValue) {
             let bytes = s.as_bytes();
             buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             buf.extend_from_slice(bytes);
+        }
+        TypedValue::List(items) => {
+            buf.push(TAG_LIST);
+            buf.extend_from_slice(&(items.len() as u32).to_le_bytes());
+            for item in items {
+                serialize_typed_value(buf, item);
+            }
         }
         // Unsupported types stored as null.
         _ => buf.push(TAG_NULL),
@@ -321,6 +329,18 @@ fn deserialize_typed_value(data: &[u8], offset: &mut usize) -> KyuResult<TypedVa
                 .map_err(|e| KyuError::Storage(format!("invalid UTF-8 in table data: {e}")))?;
             *offset += len;
             Ok(TypedValue::String(SmolStr::new(s)))
+        }
+        TAG_LIST => {
+            ensure_remaining(data, *offset, 4)?;
+            let len = u32::from_le_bytes(data[*offset..*offset + 4].try_into().unwrap()) as usize;
+            *offset += 4;
+            // Each element takes at least its tag byte.
+            ensure_remaining(data, *offset, len)?;
+            let mut items = Vec::with_capacity(len);
+            for _ in 0..len {
+                items.push(deserialize_typed_value(data, offset)?);
+            }
+            Ok(TypedValue::List(items))
         }
         _ => Err(KyuError::Storage(format!("unknown TypedValue tag: {tag}"))),
     }
@@ -484,6 +504,12 @@ mod tests {
             TypedValue::Double(std::f64::consts::E),
             TypedValue::String(SmolStr::new("hello world")),
             TypedValue::String(SmolStr::new("")),
+            TypedValue::List(vec![]),
+            TypedValue::List(vec![
+                TypedValue::String(SmolStr::new("guard")),
+                TypedValue::Null,
+                TypedValue::List(vec![TypedValue::Int64(1), TypedValue::Int64(2)]),
+            ]),
         ];
 
         let mut buf = Vec::new();

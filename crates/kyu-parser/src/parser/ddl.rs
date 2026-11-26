@@ -12,10 +12,34 @@ use super::pattern::ident;
 
 type ParserError = Simple<Token>;
 
-/// Parse a type name token as a SmolStr (handles type keywords + identifiers).
+/// Parse a type name as a SmolStr: a type keyword or identifier, followed by any
+/// number of list suffixes, `[]` for a list or `[N]` for a fixed-size array, as in
+/// `STRING[]` or `FLOAT[1536]`. The catalog resolves the name.
 // Chumsky 0.9 combinators require Simple<Token>; boxing it changes the parser error API.
 #[allow(clippy::result_large_err)]
 fn type_name() -> impl Parser<Token, Spanned<SmolStr>, Error = ParserError> + Clone {
+    let suffix = just(Token::LeftBracket)
+        .ignore_then(select! { Token::Integer(n) => n }.or_not())
+        .then_ignore(just(Token::RightBracket))
+        .map(|size| match size {
+            Some(n) => format!("[{n}]"),
+            None => String::from("[]"),
+        });
+    base_type_name()
+        .then(suffix.repeated())
+        .map(|(base, suffixes)| {
+            if suffixes.is_empty() {
+                base
+            } else {
+                SmolStr::new(format!("{base}{}", suffixes.concat()))
+            }
+        })
+        .map_with_span(|n, s| (n, s))
+}
+
+/// Parse a type keyword or identifier as a SmolStr.
+#[allow(clippy::result_large_err)]
+fn base_type_name() -> impl Parser<Token, SmolStr, Error = ParserError> + Clone {
     select! {
         Token::BoolType => SmolStr::new("BOOL"),
         Token::Int8Type => SmolStr::new("INT8"),
@@ -38,7 +62,6 @@ fn type_name() -> impl Parser<Token, Spanned<SmolStr>, Error = ParserError> + Cl
         Token::SerialType => SmolStr::new("SERIAL"),
         Token::Ident(name) => name,
     }
-    .map_with_span(|n, s| (n, s))
 }
 
 /// Parse a column definition: `name TYPE [DEFAULT expr]`
@@ -259,6 +282,21 @@ mod tests {
         assert_eq!(stmt.columns.len(), 2);
         assert_eq!(stmt.primary_key.0.as_str(), "name");
         assert!(!stmt.if_not_exists);
+    }
+
+    #[test]
+    fn create_node_table_list_columns() {
+        let stmt = parse_with(
+            create_node_table(),
+            "CREATE NODE TABLE Npc (id STRING, tags STRING[], grid INT64[][], embedding FLOAT[3], PRIMARY KEY (id))",
+        )
+        .unwrap();
+        let types: Vec<&str> = stmt
+            .columns
+            .iter()
+            .map(|c| c.data_type.0.as_str())
+            .collect();
+        assert_eq!(types, ["STRING", "STRING[]", "INT64[][]", "FLOAT[3]"]);
     }
 
     #[test]
