@@ -4,6 +4,8 @@ All notable changes to KyuGraph are documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-27
+
 ### Added
 
 - **kyu-parser / kyu-storage / kyu-api: list columns** — `CREATE NODE TABLE` and
