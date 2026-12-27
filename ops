@@ -1,1 +1,1 @@
-{"author":{"id":"bc879001b271aeebdd38a690df6011bef3fd316a5680eda2689f43e26c43d0a4"},"ops":[{"type":3,"timestamp":1798369096,"nonce":"sljBdopyHFuFddiKE3rGaXoLpFM=","message":"Fixed in 28aa4b7a74ebdbbd7d7c6b7083f2799c3abbd5a9, released in v0.5.0 (39dc7a3edaf330b3157641b501385e39f384023d).","files":null}]}
+{"author":{"id":"bc879001b271aeebdd38a690df6011bef3fd316a5680eda2689f43e26c43d0a4"},"ops":[{"type":4,"timestamp":1798369096,"nonce":"dEpcFBIG+VLxqxg8cQo23ymRzL8=","status":2}]}
