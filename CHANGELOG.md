@@ -44,6 +44,21 @@ All notable changes to KyuGraph are documented in this file.
   returned no rows, because the plan counted a variable column that the
   relationship scan does not emit. Properties such as `r.since` can now be
   returned.
+- **kyu-binder / kyu-planner: ORDER BY**: sort keys are read from the columns
+  of the projection. The projection adds a column for each key that it does not
+  return, and drops the column after the sort. A key can refer to an alias of
+  the projection. After an aggregation or `DISTINCT`, each key must be a
+  projected expression. ORDER BY read the columns of the projection's input. It
+  failed with `variable index out of range`, or it sorted on the wrong column.
+- **kyu-binder / kyu-planner: variables passed through WITH**: each variable
+  that a WITH defines is read from its own column. A node or relationship
+  variable that WITH passes on keeps its properties. The WHERE of a WITH filters
+  its rows. `MATCH (p) WITH p RETURN p.name` failed, and the WHERE had no effect.
+- **kyu-planner: aggregate column order**: `RETURN count(*) AS c, n.name`
+  returns its columns in the order of the projection.
+- **kyu-executor: projections that read a column twice**: a projection moves a
+  column out of its input only on the last read of that column. Each column
+  selection that moves into a scan uses the selection that the scan has.
 
 ## [0.4.0] — 2026-10-13
 

@@ -41,6 +41,10 @@ pub struct BoundQueryPart {
     pub updating_clauses: Vec<BoundUpdatingClause>,
     pub projection: Option<BoundProjection>,
     pub is_return: bool,
+    /// For WITH, the index of the variable that each projection item defines for the next part.
+    pub projected_variables: Vec<u32>,
+    /// The WHERE of a WITH, over the variables it defines.
+    pub projection_filter: Option<BoundExpression>,
 }
 
 // ---------------------------------------------------------------------------

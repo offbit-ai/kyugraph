@@ -34,9 +34,12 @@ pub fn build_query_plan(query: &BoundQuery, catalog: &CatalogContent) -> KyuResu
 
 fn build_query(query: &BoundQuery, catalog: &CatalogContent) -> KyuResult<LogicalPlan> {
     let mut plan = None;
+    let mut carried = Columns::default();
 
     for part in &query.parts {
-        plan = Some(build_query_part(part, plan, catalog)?);
+        let (part_plan, next) = build_query_part(part, plan, &carried, catalog)?;
+        plan = Some(part_plan);
+        carried = next;
     }
 
     let mut result = plan.unwrap_or(LogicalPlan::Empty(LogicalEmpty { num_columns: 0 }));
@@ -69,11 +72,14 @@ fn build_query(query: &BoundQuery, catalog: &CatalogContent) -> KyuResult<Logica
     Ok(result)
 }
 
+/// Plan one query part. `carried` locates the variables of the previous part's WITH in `input`.
+/// Returns the plan and, for WITH, where the variables it defines are in the plan's output.
 fn build_query_part(
     part: &BoundQueryPart,
     input: Option<LogicalPlan>,
+    carried: &Columns,
     catalog: &CatalogContent,
-) -> KyuResult<LogicalPlan> {
+) -> KyuResult<(LogicalPlan, Columns)> {
     // Start with input from previous part (WITH chaining) or nothing.
     let mut plan = input;
 
@@ -105,22 +111,33 @@ fn build_query_part(
         plan = Some(build_updating(child, clause)?);
     }
 
-    // Resolve Property expressions → Variable column references.
-    // Build property map from scan nodes in the plan tree.
-    let prop_map = if let Some(ref p) = plan {
-        build_property_map(p)
+    // Resolve variables and their properties to the columns that hold them.
+    let columns = if let Some(ref p) = plan {
+        build_columns(p, carried)
     } else {
-        HashMap::new()
+        Columns::default()
     };
 
     // Process projection (RETURN or WITH).
+    let mut next = Columns::default();
     if let Some(ref proj) = part.projection {
         let child = plan.unwrap_or(LogicalPlan::Empty(LogicalEmpty { num_columns: 0 }));
-        let child = resolve_plan_properties(child, &prop_map);
-        plan = Some(build_projection(child, proj, &prop_map)?);
+        let child = resolve_plan_columns(child, &columns);
+        let (mut projected, columns) = build_projection(child, proj, &columns, part)?;
+        if let Some(filter) = &part.projection_filter {
+            projected = LogicalPlan::Filter(Box::new(LogicalFilter {
+                child: projected,
+                predicate: resolve_columns(filter, &columns),
+            }));
+        }
+        plan = Some(projected);
+        next = columns;
     }
 
-    Ok(plan.unwrap_or(LogicalPlan::Empty(LogicalEmpty { num_columns: 0 })))
+    Ok((
+        plan.unwrap_or(LogicalPlan::Empty(LogicalEmpty { num_columns: 0 })),
+        next,
+    ))
 }
 
 fn build_match(
@@ -518,55 +535,114 @@ fn build_updating(child: LogicalPlan, clause: &BoundUpdatingClause) -> KyuResult
 fn build_projection(
     child: LogicalPlan,
     proj: &BoundProjection,
-    prop_map: &HashMap<(u32, SmolStr), u32>,
-) -> KyuResult<LogicalPlan> {
+    columns: &Columns,
+    part: &BoundQueryPart,
+) -> KyuResult<(LogicalPlan, Columns)> {
     // Separate aggregates from non-aggregates.
     let has_aggregates = proj
         .items
         .iter()
         .any(|item| contains_aggregate(&item.expression));
 
+    let resolve = |e: &BoundExpression| resolve_columns(e, columns);
     let mut plan = child;
+    // The resolved expression of each output column, which sort keys are matched against.
+    let mut outputs: Vec<BoundExpression> = Vec::new();
+    let mut aliases: Vec<SmolStr> = Vec::new();
+    // Where the variables a WITH defines are in the output.
+    let mut next = Columns::default();
 
     if has_aggregates {
         let mut group_by = Vec::new();
         let mut group_by_aliases = Vec::new();
         let mut aggregates = Vec::new();
+        let mut kinds = Vec::with_capacity(proj.items.len());
 
         for item in &proj.items {
+            let resolved = resolve(&item.expression);
             if contains_aggregate(&item.expression) {
-                // Extract aggregate spec — resolve properties in arguments.
-                let resolved_expr = resolve_properties(&item.expression, prop_map);
-                let spec = extract_aggregate(&resolved_expr, &item.alias);
-                aggregates.push(spec);
+                kinds.push((true, aggregates.len()));
+                aggregates.push(extract_aggregate(&resolved, &item.alias));
             } else {
                 // Non-aggregate expression is an implicit group-by key.
-                group_by.push(resolve_properties(&item.expression, prop_map));
+                kinds.push((false, group_by.len()));
+                group_by.push(resolved.clone());
                 group_by_aliases.push(item.alias.clone());
             }
+            outputs.push(resolved);
+            aliases.push(item.alias.clone());
         }
 
+        // The aggregate emits its keys, then its aggregates. A projection puts the columns back
+        // in the order of the items when the two differ.
+        let keys = group_by.len();
+        let positions: Vec<u32> = kinds
+            .iter()
+            .map(|&(aggregate, i)| if aggregate { keys + i } else { i } as u32)
+            .collect();
         plan = LogicalPlan::Aggregate(Box::new(LogicalAggregate {
             child: plan,
             group_by,
             aggregates,
             group_by_aliases,
         }));
-
-        // After aggregation, we don't need a separate projection —
-        // the aggregate node produces the final columns directly.
+        if positions.iter().enumerate().any(|(i, &p)| p != i as u32) {
+            plan = LogicalPlan::Projection(Box::new(LogicalProjection {
+                child: plan,
+                expressions: positions
+                    .iter()
+                    .zip(&outputs)
+                    .map(|(&index, e)| BoundExpression::Variable {
+                        index,
+                        result_type: e.result_type().clone(),
+                    })
+                    .collect(),
+                aliases: aliases.clone(),
+            }));
+        }
+        for (i, &variable) in part.projected_variables.iter().enumerate() {
+            next.vars.insert(variable, i as u32);
+        }
     } else {
-        // Simple projection — resolve property accesses to column indices.
-        let expressions: Vec<_> = proj
-            .items
-            .iter()
-            .map(|i| resolve_properties(&i.expression, prop_map))
-            .collect();
-        let aliases: Vec<_> = proj.items.iter().map(|i| i.alias.clone()).collect();
+        let schema = plan.output_schema();
+        for (i, item) in proj.items.iter().enumerate() {
+            let variable = part.projected_variables.get(i).copied();
+            // WITH passes a node or relationship variable on as all of its property columns.
+            let properties = match (&item.expression, variable) {
+                (BoundExpression::Variable { index, .. }, Some(_)) => {
+                    let mut properties: Vec<_> = columns
+                        .props
+                        .iter()
+                        .filter(|((owner, _), _)| owner == index)
+                        .map(|((_, name), &column)| (column, name.clone()))
+                        .collect();
+                    properties.sort();
+                    properties
+                }
+                _ => Vec::new(),
+            };
+            if let (Some(variable), false) = (variable, properties.is_empty()) {
+                for (column, name) in properties {
+                    next.props
+                        .insert((variable, name.clone()), outputs.len() as u32);
+                    outputs.push(BoundExpression::Variable {
+                        index: column,
+                        result_type: schema[column as usize].1.clone(),
+                    });
+                    aliases.push(SmolStr::new(format!("{}.{name}", item.alias)));
+                }
+                continue;
+            }
+            if let Some(variable) = variable {
+                next.vars.insert(variable, outputs.len() as u32);
+            }
+            outputs.push(resolve(&item.expression));
+            aliases.push(item.alias.clone());
+        }
         plan = LogicalPlan::Projection(Box::new(LogicalProjection {
             child: plan,
-            expressions,
-            aliases,
+            expressions: outputs.clone(),
+            aliases: aliases.clone(),
         }));
     }
 
@@ -575,17 +651,68 @@ fn build_projection(
         plan = LogicalPlan::Distinct(Box::new(LogicalDistinct { child: plan }));
     }
 
-    // Apply ORDER BY — resolve properties in sort expressions.
+    // Apply ORDER BY. A key the projection emits is read from its column. Any other key is
+    // projected as an extra column for the sort, and dropped after it.
     if !proj.order_by.is_empty() {
-        let order_by = proj
-            .order_by
-            .iter()
-            .map(|(e, ord)| (resolve_properties(e, prop_map), *ord))
-            .collect();
+        let width = outputs.len();
+        let emitted: Vec<String> = outputs.iter().map(|e| format!("{e:?}")).collect();
+        let mut hidden = Vec::new();
+        let mut order_by = Vec::with_capacity(proj.order_by.len());
+        for (e, ord) in &proj.order_by {
+            let key = resolve(e);
+            let index = match emitted.iter().position(|o| *o == format!("{key:?}")) {
+                Some(index) => index,
+                None if has_aggregates || proj.distinct => {
+                    return Err(KyuError::Binder(format!(
+                        "ORDER BY after {} can only use the projected expressions",
+                        if has_aggregates {
+                            "an aggregation"
+                        } else {
+                            "DISTINCT"
+                        }
+                    )));
+                }
+                None => {
+                    hidden.push(key.clone());
+                    width + hidden.len() - 1
+                }
+            };
+            order_by.push((
+                BoundExpression::Variable {
+                    index: index as u32,
+                    result_type: key.result_type().clone(),
+                },
+                *ord,
+            ));
+        }
+        if !hidden.is_empty()
+            && let LogicalPlan::Projection(p) = &mut plan
+        {
+            for (i, key) in hidden.into_iter().enumerate() {
+                p.expressions.push(key);
+                p.aliases.push(SmolStr::new(format!("_order{i}")));
+            }
+        }
+        let sorted_wider =
+            matches!(&plan, LogicalPlan::Projection(p) if p.expressions.len() > width);
         plan = LogicalPlan::OrderBy(Box::new(LogicalOrderBy {
             child: plan,
             order_by,
         }));
+        if sorted_wider {
+            plan = LogicalPlan::Projection(Box::new(LogicalProjection {
+                child: plan,
+                expressions: outputs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| BoundExpression::Variable {
+                        index: i as u32,
+                        result_type: e.result_type().clone(),
+                    })
+                    .collect(),
+                aliases,
+            }));
+        }
     }
 
     // Apply SKIP and LIMIT.
@@ -599,7 +726,7 @@ fn build_projection(
         }));
     }
 
-    Ok(plan)
+    Ok((plan, next))
 }
 
 /// Check if an expression contains an aggregate function call or COUNT(*).
@@ -668,25 +795,38 @@ fn eval_constant_u64(expr: &BoundExpression) -> Option<u64> {
 
 use std::collections::HashMap;
 
-/// Build a property map from a logical plan tree.
-/// Maps (variable_index, property_name) → physical column index.
-fn build_property_map(plan: &LogicalPlan) -> HashMap<(u32, SmolStr), u32> {
-    let mut map = HashMap::new();
-    let mut offset = 0u32;
-    collect_scan_properties(plan, &mut map, &mut offset);
-    map
+/// Where a query part's variables are among the columns of its plan.
+#[derive(Clone, Debug, Default)]
+struct Columns {
+    /// (variable index, property name) → column, for node and relationship variables.
+    props: HashMap<(u32, SmolStr), u32>,
+    /// Variable index → column, for variables that hold one value.
+    vars: HashMap<u32, u32>,
 }
 
-fn collect_scan_properties(
-    plan: &LogicalPlan,
-    map: &mut HashMap<(u32, SmolStr), u32>,
-    offset: &mut u32,
-) {
+impl Columns {
+    fn is_empty(&self) -> bool {
+        self.props.is_empty() && self.vars.is_empty()
+    }
+}
+
+/// Locate the variables of a plan tree. `carried` locates them in the output of the previous
+/// query part, which the tree holds once.
+fn build_columns(plan: &LogicalPlan, carried: &Columns) -> Columns {
+    let mut columns = Columns::default();
+    let mut offset = 0u32;
+    collect_columns(plan, carried, &mut columns, &mut offset);
+    columns
+}
+
+fn collect_columns(plan: &LogicalPlan, carried: &Columns, columns: &mut Columns, offset: &mut u32) {
     match plan {
         LogicalPlan::ScanNode(scan) => {
             if let Some(var_idx) = scan.variable_index {
                 for (i, (name, _)) in scan.output_columns.iter().enumerate() {
-                    map.insert((var_idx, name.clone()), *offset + i as u32);
+                    columns
+                        .props
+                        .insert((var_idx, name.clone()), *offset + i as u32);
                 }
             }
             *offset += scan.output_columns.len() as u32;
@@ -694,235 +834,167 @@ fn collect_scan_properties(
         LogicalPlan::ScanRel(scan) => {
             if let Some(var_idx) = scan.variable_index {
                 for (i, (name, _)) in scan.output_columns.iter().enumerate() {
-                    map.insert((var_idx, name.clone()), *offset + i as u32);
+                    columns
+                        .props
+                        .insert((var_idx, name.clone()), *offset + i as u32);
                 }
             }
             *offset += scan.output_columns.len() as u32;
         }
         LogicalPlan::CrossProduct(cp) => {
-            collect_scan_properties(&cp.left, map, offset);
-            collect_scan_properties(&cp.right, map, offset);
+            collect_columns(&cp.left, carried, columns, offset);
+            collect_columns(&cp.right, carried, columns, offset);
         }
         LogicalPlan::HashJoin(j) => {
-            collect_scan_properties(&j.build, map, offset);
-            collect_scan_properties(&j.probe, map, offset);
+            collect_columns(&j.build, carried, columns, offset);
+            collect_columns(&j.probe, carried, columns, offset);
         }
         LogicalPlan::Filter(f) => {
-            collect_scan_properties(&f.child, map, offset);
+            collect_columns(&f.child, carried, columns, offset);
         }
         LogicalPlan::Unwind(u) => {
-            collect_scan_properties(&u.child, map, offset);
+            collect_columns(&u.child, carried, columns, offset);
             // Unwind adds one column (the unwound variable).
+            columns.vars.insert(u.variable_index, *offset);
             *offset += 1;
         }
         LogicalPlan::RecursiveJoin(rj) => {
             // Map child (source node) properties.
-            collect_scan_properties(&rj.child, map, offset);
+            collect_columns(&rj.child, carried, columns, offset);
             // Map dest node properties starting at current offset.
             if let Some(var_idx) = rj.dest_variable_index {
                 for (i, (name, _)) in rj.dest_columns.iter().enumerate() {
-                    map.insert((var_idx, name.clone()), *offset + i as u32);
+                    columns
+                        .props
+                        .insert((var_idx, name.clone()), *offset + i as u32);
                 }
             }
             *offset += rj.dest_columns.len() as u32;
+        }
+        LogicalPlan::Projection(_)
+        | LogicalPlan::Aggregate(_)
+        | LogicalPlan::OrderBy(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Distinct(_) => {
+            for (key, column) in &carried.props {
+                columns.props.insert(key.clone(), *offset + column);
+            }
+            for (variable, column) in &carried.vars {
+                columns.vars.insert(*variable, *offset + column);
+            }
+            *offset += plan.output_schema().len() as u32;
         }
         _ => {}
     }
 }
 
-/// Recursively resolve Property expressions to Variable column references.
+/// Whether `plan` is the output of a query part: its projection, aggregate, sort, limit or
+/// distinct, or the filter of a WITH over one of those.
+fn is_part_output(plan: &LogicalPlan) -> bool {
+    match plan {
+        LogicalPlan::Projection(_)
+        | LogicalPlan::Aggregate(_)
+        | LogicalPlan::OrderBy(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Distinct(_) => true,
+        LogicalPlan::Filter(f) => is_part_output(&f.child),
+        _ => false,
+    }
+}
+
+/// Resolve the properties of node and relationship variables to the columns that hold them.
 pub fn resolve_properties(
     expr: &BoundExpression,
     map: &HashMap<(u32, SmolStr), u32>,
 ) -> BoundExpression {
-    match expr {
-        BoundExpression::Property {
-            object,
-            property_name,
-            result_type,
-            ..
-        } => {
-            if let BoundExpression::Variable { index, .. } = object.as_ref()
-                && let Some(&col_idx) = map.get(&(*index, property_name.clone()))
-            {
-                return BoundExpression::Variable {
-                    index: col_idx,
-                    result_type: result_type.clone(),
-                };
-            }
-            expr.clone()
-        }
-        BoundExpression::BinaryOp {
-            op,
-            left,
-            right,
-            result_type,
-        } => BoundExpression::BinaryOp {
-            op: *op,
-            left: Box::new(resolve_properties(left, map)),
-            right: Box::new(resolve_properties(right, map)),
-            result_type: result_type.clone(),
-        },
-        BoundExpression::UnaryOp {
-            op,
-            operand,
-            result_type,
-        } => BoundExpression::UnaryOp {
-            op: *op,
-            operand: Box::new(resolve_properties(operand, map)),
-            result_type: result_type.clone(),
-        },
-        BoundExpression::Comparison { op, left, right } => BoundExpression::Comparison {
-            op: *op,
-            left: Box::new(resolve_properties(left, map)),
-            right: Box::new(resolve_properties(right, map)),
-        },
-        BoundExpression::IsNull { expr, negated } => BoundExpression::IsNull {
-            expr: Box::new(resolve_properties(expr, map)),
-            negated: *negated,
-        },
-        BoundExpression::InList {
-            expr,
-            list,
-            negated,
-            whole,
-        } => BoundExpression::InList {
-            expr: Box::new(resolve_properties(expr, map)),
-            list: list.iter().map(|e| resolve_properties(e, map)).collect(),
-            negated: *negated,
-            whole: *whole,
-        },
-        BoundExpression::FunctionCall {
-            function_id,
-            function_name,
-            args,
-            distinct,
-            result_type,
-        } => BoundExpression::FunctionCall {
-            function_id: *function_id,
-            function_name: function_name.clone(),
-            args: args.iter().map(|a| resolve_properties(a, map)).collect(),
-            distinct: *distinct,
-            result_type: result_type.clone(),
-        },
-        BoundExpression::Case {
-            operand,
-            whens,
-            else_expr,
-            result_type,
-        } => BoundExpression::Case {
-            operand: operand
-                .as_ref()
-                .map(|o| Box::new(resolve_properties(o, map))),
-            whens: whens
-                .iter()
-                .map(|(w, t)| (resolve_properties(w, map), resolve_properties(t, map)))
-                .collect(),
-            else_expr: else_expr
-                .as_ref()
-                .map(|e| Box::new(resolve_properties(e, map))),
-            result_type: result_type.clone(),
-        },
-        BoundExpression::Cast { expr, target_type } => BoundExpression::Cast {
-            expr: Box::new(resolve_properties(expr, map)),
-            target_type: target_type.clone(),
-        },
-        BoundExpression::StringOp { op, left, right } => BoundExpression::StringOp {
-            op: *op,
-            left: Box::new(resolve_properties(left, map)),
-            right: Box::new(resolve_properties(right, map)),
-        },
-        BoundExpression::Subscript {
-            expr,
-            index,
-            result_type,
-        } => BoundExpression::Subscript {
-            expr: Box::new(resolve_properties(expr, map)),
-            index: Box::new(resolve_properties(index, map)),
-            result_type: result_type.clone(),
-        },
-        // Leaf expressions (Literal, Variable, Parameter, CountStar, etc.)
-        _ => expr.clone(),
-    }
+    expr.rewrite(&mut |e| resolve_property(e, map))
 }
 
-/// Walk a logical plan tree and resolve all Property expressions using the map.
-fn resolve_plan_properties(plan: LogicalPlan, map: &HashMap<(u32, SmolStr), u32>) -> LogicalPlan {
-    if map.is_empty() {
+fn resolve_property(
+    expr: &BoundExpression,
+    map: &HashMap<(u32, SmolStr), u32>,
+) -> Option<BoundExpression> {
+    let BoundExpression::Property {
+        object,
+        property_name,
+        result_type,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let BoundExpression::Variable { index, .. } = object.as_ref() else {
+        return None;
+    };
+    map.get(&(*index, property_name.clone()))
+        .map(|&column| BoundExpression::Variable {
+            index: column,
+            result_type: result_type.clone(),
+        })
+}
+
+/// Resolve variables, and the properties of node and relationship variables, to their columns.
+fn resolve_columns(expr: &BoundExpression, columns: &Columns) -> BoundExpression {
+    expr.rewrite(&mut |e| {
+        if let Some(resolved) = resolve_property(e, &columns.props) {
+            return Some(resolved);
+        }
+        match e {
+            BoundExpression::Variable { index, result_type } => {
+                columns
+                    .vars
+                    .get(index)
+                    .map(|&column| BoundExpression::Variable {
+                        index: column,
+                        result_type: result_type.clone(),
+                    })
+            }
+            _ => None,
+        }
+    })
+}
+
+/// Resolve the expressions of the plan tree built for this query part. The output of the previous
+/// part is resolved already.
+fn resolve_plan_columns(plan: LogicalPlan, map: &Columns) -> LogicalPlan {
+    if map.is_empty() || is_part_output(&plan) {
         return plan;
     }
     match plan {
         LogicalPlan::Filter(f) => LogicalPlan::Filter(Box::new(LogicalFilter {
-            child: resolve_plan_properties(f.child, map),
-            predicate: resolve_properties(&f.predicate, map),
-        })),
-        LogicalPlan::Projection(p) => LogicalPlan::Projection(Box::new(LogicalProjection {
-            child: resolve_plan_properties(p.child, map),
-            expressions: p
-                .expressions
-                .iter()
-                .map(|e| resolve_properties(e, map))
-                .collect(),
-            aliases: p.aliases,
-        })),
-        LogicalPlan::Aggregate(a) => LogicalPlan::Aggregate(Box::new(LogicalAggregate {
-            child: resolve_plan_properties(a.child, map),
-            group_by: a
-                .group_by
-                .iter()
-                .map(|e| resolve_properties(e, map))
-                .collect(),
-            aggregates: a
-                .aggregates
-                .into_iter()
-                .map(|mut agg| {
-                    agg.arg = agg.arg.map(|a| resolve_properties(&a, map));
-                    agg
-                })
-                .collect(),
-            group_by_aliases: a.group_by_aliases,
-        })),
-        LogicalPlan::OrderBy(o) => LogicalPlan::OrderBy(Box::new(LogicalOrderBy {
-            child: resolve_plan_properties(o.child, map),
-            order_by: o
-                .order_by
-                .iter()
-                .map(|(e, ord)| (resolve_properties(e, map), *ord))
-                .collect(),
-        })),
-        LogicalPlan::Limit(l) => LogicalPlan::Limit(Box::new(LogicalLimit {
-            child: resolve_plan_properties(l.child, map),
-            skip: l.skip,
-            limit: l.limit,
-        })),
-        LogicalPlan::Distinct(d) => LogicalPlan::Distinct(Box::new(LogicalDistinct {
-            child: resolve_plan_properties(d.child, map),
+            child: resolve_plan_columns(f.child, map),
+            predicate: resolve_columns(&f.predicate, map),
         })),
         LogicalPlan::CrossProduct(cp) => LogicalPlan::CrossProduct(Box::new(LogicalCrossProduct {
-            left: resolve_plan_properties(cp.left, map),
-            right: resolve_plan_properties(cp.right, map),
+            left: resolve_plan_columns(cp.left, map),
+            right: resolve_plan_columns(cp.right, map),
         })),
         LogicalPlan::HashJoin(j) => LogicalPlan::HashJoin(Box::new(LogicalHashJoin {
-            build: resolve_plan_properties(j.build, map),
-            probe: resolve_plan_properties(j.probe, map),
+            build: resolve_plan_columns(j.build, map),
+            probe: resolve_plan_columns(j.probe, map),
             build_keys: j
                 .build_keys
                 .iter()
-                .map(|e| resolve_properties(e, map))
+                .map(|e| resolve_columns(e, map))
                 .collect(),
             probe_keys: j
                 .probe_keys
                 .iter()
-                .map(|e| resolve_properties(e, map))
+                .map(|e| resolve_columns(e, map))
                 .collect(),
         })),
         LogicalPlan::RecursiveJoin(rj) => {
             LogicalPlan::RecursiveJoin(Box::new(LogicalRecursiveJoin {
-                child: resolve_plan_properties(rj.child, map),
+                child: resolve_plan_columns(rj.child, map),
                 ..*rj
             }))
         }
-        // Leaf/other nodes pass through
+        LogicalPlan::Unwind(u) => LogicalPlan::Unwind(Box::new(LogicalUnwind {
+            expression: resolve_columns(&u.expression, map),
+            child: resolve_plan_columns(u.child, map),
+            ..*u
+        })),
+        // Leaf nodes, and the output of the previous part, pass through
         other => other,
     }
 }

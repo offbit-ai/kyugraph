@@ -26,15 +26,18 @@ fn query_parser() -> impl Parser<Token, Query, Error = ParserError> + Clone {
         .then(updating_clause().repeated())
         .then(
             return_clause()
-                .map(|proj| (proj, true))
-                .or(with_clause().map(|(proj, _where)| (proj, false))),
+                .map(|proj| (proj, true, None))
+                .or(with_clause().map(|(proj, filter)| (proj, false, filter))),
         )
-        .map(|((reading, updating), (projection, is_return))| QueryPart {
-            reading_clauses: reading,
-            updating_clauses: updating,
-            projection: Some(projection),
-            is_return,
-        });
+        .map(
+            |((reading, updating), (projection, is_return, where_clause))| QueryPart {
+                reading_clauses: reading,
+                updating_clauses: updating,
+                projection: Some(projection),
+                is_return,
+                where_clause,
+            },
+        );
 
     // A single-clause query with no RETURN (e.g., just CREATE)
     let update_only = reading_clause()
@@ -45,6 +48,7 @@ fn query_parser() -> impl Parser<Token, Query, Error = ParserError> + Clone {
             updating_clauses: updating,
             projection: None,
             is_return: false,
+            where_clause: None,
         });
 
     let parts = query_part

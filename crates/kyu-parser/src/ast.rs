@@ -49,6 +49,8 @@ pub struct QueryPart {
     pub projection: Option<ProjectionBody>,
     /// `true` = RETURN, `false` = WITH.
     pub is_return: bool,
+    /// The WHERE of a WITH, which filters its projected rows.
+    pub where_clause: Option<Spanned<Expression>>,
 }
 
 // =============================================================================

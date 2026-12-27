@@ -153,6 +153,144 @@ impl BoundExpression {
             Self::CountStar | Self::FunctionCall { distinct: true, .. }
         )
     }
+
+    /// Copy this expression, replacing each subexpression for which `f` returns `Some`.
+    ///
+    /// `f` sees a node before its children, and the children of a replaced node are not visited.
+    pub fn rewrite(&self, f: &mut dyn FnMut(&BoundExpression) -> Option<BoundExpression>) -> Self {
+        if let Some(replaced) = f(self) {
+            return replaced;
+        }
+        let mut sub = |e: &BoundExpression| Box::new(e.rewrite(f));
+        match self {
+            Self::Literal { .. }
+            | Self::Variable { .. }
+            | Self::Parameter { .. }
+            | Self::CountStar => self.clone(),
+            Self::Property {
+                object,
+                property_id,
+                property_name,
+                result_type,
+            } => Self::Property {
+                object: sub(object),
+                property_id: *property_id,
+                property_name: property_name.clone(),
+                result_type: result_type.clone(),
+            },
+            Self::UnaryOp {
+                op,
+                operand,
+                result_type,
+            } => Self::UnaryOp {
+                op: *op,
+                operand: sub(operand),
+                result_type: result_type.clone(),
+            },
+            Self::BinaryOp {
+                op,
+                left,
+                right,
+                result_type,
+            } => Self::BinaryOp {
+                op: *op,
+                left: sub(left),
+                right: sub(right),
+                result_type: result_type.clone(),
+            },
+            Self::Comparison { op, left, right } => Self::Comparison {
+                op: *op,
+                left: sub(left),
+                right: sub(right),
+            },
+            Self::IsNull { expr, negated } => Self::IsNull {
+                expr: sub(expr),
+                negated: *negated,
+            },
+            Self::InList {
+                expr,
+                list,
+                negated,
+                whole,
+            } => Self::InList {
+                expr: sub(expr),
+                list: list.iter().map(|e| *sub(e)).collect(),
+                negated: *negated,
+                whole: *whole,
+            },
+            Self::FunctionCall {
+                function_id,
+                function_name,
+                args,
+                distinct,
+                result_type,
+            } => Self::FunctionCall {
+                function_id: *function_id,
+                function_name: function_name.clone(),
+                args: args.iter().map(|e| *sub(e)).collect(),
+                distinct: *distinct,
+                result_type: result_type.clone(),
+            },
+            Self::Case {
+                operand,
+                whens,
+                else_expr,
+                result_type,
+            } => Self::Case {
+                operand: operand.as_deref().map(&mut sub),
+                whens: whens.iter().map(|(w, t)| (*sub(w), *sub(t))).collect(),
+                else_expr: else_expr.as_deref().map(&mut sub),
+                result_type: result_type.clone(),
+            },
+            Self::ListLiteral {
+                elements,
+                result_type,
+            } => Self::ListLiteral {
+                elements: elements.iter().map(|e| *sub(e)).collect(),
+                result_type: result_type.clone(),
+            },
+            Self::MapLiteral {
+                entries,
+                result_type,
+            } => Self::MapLiteral {
+                entries: entries.iter().map(|(k, v)| (*sub(k), *sub(v))).collect(),
+                result_type: result_type.clone(),
+            },
+            Self::Subscript {
+                expr,
+                index,
+                result_type,
+            } => Self::Subscript {
+                expr: sub(expr),
+                index: sub(index),
+                result_type: result_type.clone(),
+            },
+            Self::Slice {
+                expr,
+                from,
+                to,
+                result_type,
+            } => Self::Slice {
+                expr: sub(expr),
+                from: from.as_deref().map(&mut sub),
+                to: to.as_deref().map(&mut sub),
+                result_type: result_type.clone(),
+            },
+            Self::StringOp { op, left, right } => Self::StringOp {
+                op: *op,
+                left: sub(left),
+                right: sub(right),
+            },
+            Self::Cast { expr, target_type } => Self::Cast {
+                expr: sub(expr),
+                target_type: target_type.clone(),
+            },
+            Self::HasLabel { expr, table_ids } => Self::HasLabel {
+                expr: sub(expr),
+                table_ids: table_ids.clone(),
+            },
+        }
+    }
 }
 
 #[cfg(test)]

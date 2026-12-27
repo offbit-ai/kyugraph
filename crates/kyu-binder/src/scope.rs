@@ -123,7 +123,13 @@ impl BinderScope {
     ///
     /// The new scope contains only the projected variables with new indices.
     /// Previous variables become invisible (WITH semantics).
-    pub fn new_from_projection(&mut self, projected: Vec<(SmolStr, LogicalType)>) {
+    ///
+    /// Each entry is a name, a type and the table of a node or relationship variable passed on
+    /// whole. Returns the index given to each entry.
+    pub fn new_from_projection(
+        &mut self,
+        projected: Vec<(SmolStr, LogicalType, Option<TableId>)>,
+    ) -> Vec<u32> {
         // Pop the current frame.
         if self.frames.len() > 1 {
             self.frames.pop();
@@ -135,21 +141,33 @@ impl BinderScope {
         let mut new_frame = ScopeFrame {
             variables: Vec::with_capacity(projected.len()),
         };
-        for (name, data_type) in projected {
+        let mut indices = Vec::with_capacity(projected.len());
+        for (name, data_type, table_id) in projected {
             let lower = SmolStr::new(name.to_lowercase());
             let index = self.next_index;
             self.next_index += 1;
+            indices.push(index);
             new_frame.variables.push((
                 lower.clone(),
                 VariableInfo {
                     index,
                     data_type,
-                    table_id: None,
+                    table_id,
                     name: lower,
                 },
             ));
         }
         self.frames.push(new_frame);
+        indices
+    }
+
+    /// Find a variable in any frame by its index.
+    pub fn by_index(&self, index: u32) -> Option<&VariableInfo> {
+        self.frames
+            .iter()
+            .flat_map(|frame| frame.variables.iter())
+            .map(|(_, info)| info)
+            .find(|info| info.index == index)
     }
 }
 
@@ -251,8 +269,8 @@ mod tests {
         scope.define("old_var", LogicalType::Int64, None).unwrap();
 
         scope.new_from_projection(vec![
-            (SmolStr::new("name"), LogicalType::String),
-            (SmolStr::new("age"), LogicalType::Int64),
+            (SmolStr::new("name"), LogicalType::String, None),
+            (SmolStr::new("age"), LogicalType::Int64, None),
         ]);
 
         // Old variable is gone.

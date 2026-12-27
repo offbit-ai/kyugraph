@@ -17,8 +17,20 @@ use crate::value_vector::{SelectionVector, ValueVector};
 pub struct ProjectionOp {
     pub child: Box<PhysicalOperator>,
     pub expressions: Vec<BoundExpression>,
+    /// Whether each expression is a column that no later expression reads, so it can be moved.
+    movable: Vec<bool>,
     #[cfg(feature = "jit")]
     jit_states: Vec<Option<crate::jit::JitState>>,
+}
+
+/// The columns an expression reads.
+fn columns_read(expr: &BoundExpression, out: &mut Vec<u32>) {
+    expr.rewrite(&mut |e| {
+        if let BoundExpression::Variable { index, .. } = e {
+            out.push(*index);
+        }
+        None
+    });
 }
 
 impl ProjectionOp {
@@ -29,9 +41,23 @@ impl ProjectionOp {
             .map(|e| crate::jit::JitState::new_projection(e, 100_000))
             .collect();
 
+        let movable = (0..expressions.len())
+            .map(|i| match &expressions[i] {
+                BoundExpression::Variable { index, .. } => {
+                    let mut later = Vec::new();
+                    for e in &expressions[i + 1..] {
+                        columns_read(e, &mut later);
+                    }
+                    !later.contains(index)
+                }
+                _ => false,
+            })
+            .collect();
+
         Self {
             child: Box::new(child),
             expressions,
+            movable,
             #[cfg(feature = "jit")]
             jit_states,
         }
@@ -49,12 +75,13 @@ impl ProjectionOp {
         #[cfg(feature = "jit")]
         let jit_cache = ctx.jit_cache();
 
-        for expr in &self.expressions {
+        for (position, expr) in self.expressions.iter().enumerate() {
             #[cfg(feature = "jit")]
             let index = out_columns.len();
             // Fast path: Variable ref with identity selection — move column, no clone.
             if let BoundExpression::Variable { index, .. } = expr
                 && is_identity
+                && self.movable[position]
             {
                 out_columns.push(chunk.take_column(*index as usize));
                 continue;

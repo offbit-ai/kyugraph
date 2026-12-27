@@ -3021,4 +3021,141 @@ mod tests {
             "multi-hop reverse+forward should return 1 invoice"
         );
     }
+
+    /// The rows of `query`, with each value as text.
+    fn texts(conn: &crate::connection::Connection, query: &str) -> Vec<Vec<String>> {
+        let result = conn
+            .query(query)
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        result
+            .iter_rows()
+            .map(|row| {
+                row.iter()
+                    .map(|value| match value {
+                        TypedValue::String(s) => s.to_string(),
+                        TypedValue::Int64(i) => i.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn table(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| row.iter().map(|s| s.to_string()).collect())
+            .collect()
+    }
+
+    /// Persons a (Ann), b (Bob) and c (Amy).
+    fn three_people(delta: bool) -> (Database, crate::connection::Connection) {
+        let (db, conn) = people(delta);
+        conn.query("CREATE (n:Person {id: 'c', name: 'Amy'})")
+            .unwrap();
+        (db, conn)
+    }
+
+    #[test]
+    fn order_by_keys() {
+        let (_db, conn) = three_people(false);
+        let cases: &[(&str, &[&[&str]])] = &[
+            (
+                "MATCH (p:Person) RETURN p.id ORDER BY p.name",
+                &[&["c"], &["a"], &["b"]],
+            ),
+            (
+                "MATCH (p:Person) RETURN p.name AS n ORDER BY n DESC",
+                &[&["Bob"], &["Ann"], &["Amy"]],
+            ),
+            (
+                "MATCH (p:Person) RETURN p.id AS id, p.name AS name ORDER BY name",
+                &[&["c", "Amy"], &["a", "Ann"], &["b", "Bob"]],
+            ),
+            (
+                "MATCH (p:Person) RETURN p.id ORDER BY lower(p.name) DESC LIMIT 2",
+                &[&["b"], &["a"]],
+            ),
+            (
+                "MATCH (p:Person) RETURN DISTINCT p.name ORDER BY p.name",
+                &[&["Amy"], &["Ann"], &["Bob"]],
+            ),
+            (
+                "MATCH (p:Person) RETURN count(*) AS c, p.name ORDER BY c DESC, p.name",
+                &[&["1", "Amy"], &["1", "Ann"], &["1", "Bob"]],
+            ),
+            (
+                "MATCH (p:Person) UNWIND [2, 1] AS x RETURN p.id, x ORDER BY p.id, x LIMIT 3",
+                &[&["a", "1"], &["a", "2"], &["b", "1"]],
+            ),
+            (
+                "MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a.name, b.name ORDER BY b.name",
+                &[&["Ann", "Bob"]],
+            ),
+            (
+                "MATCH (p:Person) RETURN p.name, lower(p.name) ORDER BY p.name",
+                &[&["Amy", "amy"], &["Ann", "ann"], &["Bob", "bob"]],
+            ),
+        ];
+        for (query, rows) in cases {
+            assert_eq!(texts(&conn, query), table(rows), "{query}");
+        }
+        for query in [
+            "MATCH (p:Person) RETURN DISTINCT p.name ORDER BY p.id",
+            "MATCH (p:Person) RETURN count(*) AS c ORDER BY p.name",
+        ] {
+            assert!(conn.query(query).is_err(), "{query}");
+        }
+    }
+
+    #[test]
+    fn with_passes_variables() {
+        for delta in [false, true] {
+            let (_db, conn) = three_people(delta);
+            let cases: &[(&str, &[&[&str]])] = &[
+                (
+                    "MATCH (p:Person) WITH p.name AS name, p.id AS id ORDER BY id DESC RETURN name, id",
+                    &[&["Amy", "c"], &["Bob", "b"], &["Ann", "a"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p ORDER BY p.name LIMIT 2 RETURN p.id, p.name",
+                    &[&["c", "Amy"], &["a", "Ann"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p, p.name AS n RETURN n, p.id ORDER BY p.id DESC",
+                    &[&["Amy", "c"], &["Bob", "b"], &["Ann", "a"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p.name AS n, p.name AS m RETURN n, m ORDER BY n",
+                    &[&["Amy", "Amy"], &["Ann", "Ann"], &["Bob", "Bob"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p.name AS name, count(*) AS c RETURN c, name ORDER BY name DESC",
+                    &[&["1", "Bob"], &["1", "Ann"], &["1", "Amy"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p MATCH (q:Person) WHERE q.id <> p.id AND p.id = 'a' RETURN q.id ORDER BY q.id",
+                    &[&["b"], &["c"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p WHERE p.name = 'Bob' RETURN p.id",
+                    &[&["b"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p.name AS name WHERE name = 'Bob' RETURN name",
+                    &[&["Bob"]],
+                ),
+                (
+                    "UNWIND ['Bob'] AS w MATCH (p:Person) WITH p, w WHERE p.name = w RETURN p.id",
+                    &[&["b"]],
+                ),
+                (
+                    "MATCH (p:Person) WITH p ORDER BY p.name LIMIT 2 WHERE p.name <> 'Amy' RETURN p.id",
+                    &[&["a"]],
+                ),
+            ];
+            for (query, rows) in cases {
+                assert_eq!(texts(&conn, query), table(rows), "{query}, delta {delta}");
+            }
+        }
+    }
 }

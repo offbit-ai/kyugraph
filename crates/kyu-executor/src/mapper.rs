@@ -52,7 +52,11 @@ pub fn map_plan(logical: &LogicalPlan) -> KyuResult<PhysicalOperator> {
             // push column selection into the scan and eliminate the projection.
             if let PhysicalOperator::ScanNode(mut scan) = child {
                 if let Some(indices) = all_variable_indices(&p.expressions) {
-                    scan.column_indices = Some(indices);
+                    // A scan that already selects columns is indexed through that selection.
+                    scan.column_indices = Some(match scan.column_indices.take() {
+                        Some(selected) => indices.iter().map(|&i| selected[i]).collect(),
+                        None => indices,
+                    });
                     return Ok(PhysicalOperator::ScanNode(scan));
                 }
                 // Not all variables — keep projection

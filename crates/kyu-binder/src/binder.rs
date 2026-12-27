@@ -102,23 +102,46 @@ impl Binder {
             None
         };
 
-        // If this is WITH (not RETURN), create new scope from projection.
+        // If this is WITH (not RETURN), create new scope from projection. A node or relationship
+        // variable passed on whole keeps its table, so the next part can read its properties.
+        let mut projected_variables = Vec::new();
         if !part.is_return
             && let Some(ref proj) = projection
         {
             let projected: Vec<_> = proj
                 .items
                 .iter()
-                .map(|item| (item.alias.clone(), item.expression.result_type().clone()))
+                .map(|item| {
+                    (
+                        item.alias.clone(),
+                        item.expression.result_type().clone(),
+                        self.table_of(&item.expression),
+                    )
+                })
                 .collect();
-            self.scope.new_from_projection(projected);
+            projected_variables = self.scope.new_from_projection(projected);
         }
+        let projection_filter = part
+            .where_clause
+            .as_ref()
+            .map(|filter| {
+                bind_expression(
+                    filter,
+                    &self.scope,
+                    &self.catalog,
+                    &self.registry,
+                    &self.bind_ctx,
+                )
+            })
+            .transpose()?;
 
         Ok(BoundQueryPart {
             reading_clauses: reading,
             updating_clauses: updating,
             projection,
             is_return: part.is_return,
+            projected_variables,
+            projection_filter,
         })
     }
 
@@ -328,7 +351,17 @@ impl Binder {
         })
     }
 
-    fn bind_projection(&self, proj: &ast::ProjectionBody) -> KyuResult<BoundProjection> {
+    /// The table of a node or relationship variable, when `expression` is one.
+    fn table_of(&self, expression: &BoundExpression) -> Option<TableId> {
+        match expression {
+            BoundExpression::Variable { index, .. } => {
+                self.scope.by_index(*index).and_then(|info| info.table_id)
+            }
+            _ => None,
+        }
+    }
+
+    fn bind_projection(&mut self, proj: &ast::ProjectionBody) -> KyuResult<BoundProjection> {
         let items = match &proj.items {
             ast::ProjectionItems::All => {
                 // RETURN * — project all variables in current scope.
@@ -367,20 +400,45 @@ impl Binder {
             }
         };
 
-        let order_by = proj
-            .order_by
-            .iter()
-            .map(|(expr, order)| {
-                let bound = bind_expression(
-                    expr,
-                    &self.scope,
-                    &self.catalog,
-                    &self.registry,
-                    &self.bind_ctx,
-                )?;
-                Ok((bound, *order))
-            })
-            .collect::<KyuResult<Vec<_>>>()?;
+        // ORDER BY sees the projection's aliases as well as the variables in scope, and an alias
+        // hides a variable of the same name. Each alias is replaced by the expression it names.
+        self.scope.push_frame();
+        let mut aliases = Vec::with_capacity(items.len());
+        for item in &items {
+            if self
+                .scope
+                .current_variables()
+                .iter()
+                .any(|(name, _)| name.as_str() == item.alias.to_lowercase().as_str())
+            {
+                continue;
+            }
+            let table_id = self.table_of(&item.expression);
+            let info =
+                self.scope
+                    .define(&item.alias, item.expression.result_type().clone(), table_id)?;
+            aliases.push((info.index, item.expression.clone()));
+        }
+        let order_by = proj.order_by.iter().map(|(expr, order)| {
+            let bound = bind_expression(
+                expr,
+                &self.scope,
+                &self.catalog,
+                &self.registry,
+                &self.bind_ctx,
+            )?;
+            let bound = bound.rewrite(&mut |e| match e {
+                BoundExpression::Variable { index, .. } => aliases
+                    .iter()
+                    .find(|(alias, _)| alias == index)
+                    .map(|(_, expression)| expression.clone()),
+                _ => None,
+            });
+            Ok((bound, *order))
+        });
+        let order_by = order_by.collect::<KyuResult<Vec<_>>>();
+        self.scope.pop_frame();
+        let order_by = order_by?;
 
         let skip = proj
             .skip

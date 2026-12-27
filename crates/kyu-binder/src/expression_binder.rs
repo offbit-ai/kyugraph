@@ -290,18 +290,7 @@ fn bind_property(
     // If the object is a variable bound to a table, resolve the property from catalog.
     if let BoundExpression::Variable { index, .. } = &bound_object {
         // Look up the variable in scope to get its table_id.
-        let var_info = scope
-            .current_variables()
-            .iter()
-            .chain(std::iter::empty()) // Just to have an iterator
-            .find(|(_, info)| info.index == *index)
-            .map(|(_, info)| info);
-
-        // Also search all frames via resolve with the variable name.
-        let var_info = var_info.or_else(|| {
-            // We need the name — search scope by index.
-            find_variable_by_index(scope, *index)
-        });
+        let var_info = scope.by_index(*index);
 
         if let Some(info) = var_info
             && let Some(table_id) = info.table_id
@@ -328,14 +317,6 @@ fn bind_property(
         property_name: key.0.clone(),
         result_type: LogicalType::Any,
     })
-}
-
-fn find_variable_by_index(scope: &BinderScope, index: u32) -> Option<&crate::scope::VariableInfo> {
-    scope
-        .current_variables()
-        .iter()
-        .find(|(_, info)| info.index == index)
-        .map(|(_, info)| info)
 }
 
 fn find_property_on_entry<'a>(
