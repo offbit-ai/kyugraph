@@ -4,6 +4,12 @@ All notable changes to KyuGraph are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **ext-json: renamed `kyugraph-ext-json`**: the package is published on
+  crates.io as `kyugraph-ext-json`, because another project owns the name
+  `ext-json` there.
+
 ## [0.5.0] — 2026-12-27
 
 ### Added

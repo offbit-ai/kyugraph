@@ -194,4 +194,4 @@ RETURN d.id,
 | ext-algo | `algo.pageRank`, `algo.wcc`, `algo.betweenness` | Graph analytics, centrality, clustering |
 | ext-fts | `fts.add`, `fts.search`, `fts.clear` | Full-text search across documents |
 | ext-vector | `vector.build`, `vector.add`, `vector.search` | Nearest neighbor search, RAG, embeddings |
-| ext-json | `json_extract`, `json_valid`, `json_type`, etc. | JSON document processing |
+| kyugraph-ext-json | `json_extract`, `json_valid`, `json_type`, etc. | JSON document processing |

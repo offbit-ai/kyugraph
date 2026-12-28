@@ -1,5 +1,5 @@
 [package]
-name = "ext-json"
+name = "kyugraph-ext-json"
 version = "0.5.0"
 edition = "2024"
 description = "JSON path and document extension for KyuGraph"

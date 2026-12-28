@@ -1,4 +1,4 @@
-//! ext-json: SIMD-accelerated JSON scalar functions.
+//! kyugraph-ext-json: SIMD-accelerated JSON scalar functions.
 //!
 //! JSON functions (`json_extract`, `json_valid`, `json_type`, `json_keys`,
 //! `json_array_length`, `json_contains`, `json_set`) are registered as built-in

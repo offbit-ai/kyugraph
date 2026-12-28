@@ -202,7 +202,7 @@ HNSW index with SIMD-accelerated distance computation (NEON on ARM, AVX2 on x86)
 | `CALL vector.add(id, vector_csv)` | `status STRING` | Insert a vector (comma-separated floats) |
 | `CALL vector.search(query_csv, k)` | `id INT64, distance DOUBLE` | Approximate k-nearest-neighbor search |
 
-### `ext-json` — JSON Functions
+### `kyugraph-ext-json` — JSON Functions
 
 SIMD-accelerated JSON scalar functions (powered by `simd-json`) usable in any expression context:
 
